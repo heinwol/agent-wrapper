@@ -1,0 +1,299 @@
+#!/usr/bin/env nu
+
+use std/log
+
+def construct_valid_project_path_for_agent [current_project_dir: path, agent_home: path]: nothing -> string {
+    let expanded_proj_dir = $current_project_dir | path expand
+    let split = $expanded_proj_dir | path split | slice 1..
+    # Dropping home prefix
+    let split = if $split.0 == "home" {
+        $split | slice 2..
+    } else {
+        $split
+    }
+    let host_result_path = [$agent_home, "projects", ...$split] | path join
+    log debug $"Host path for the agent's project: ($host_result_path)"
+    mkdir $host_result_path
+    let sandbox_result_path = ["/home/sandbox/projects", ...$split] | path join
+    log debug $"Sandbox path for the agent's project: ($sandbox_result_path)"
+    return $sandbox_result_path
+}
+
+def --wrapped main [...argv] {
+    log warning "don't forget to set --umask when it works"
+
+    if ($argv | is-empty) {
+        error make {msg: "Usage: agent-wrapper COMMAND [ARGS...]"}
+    }
+
+    # ── Configuration ──────────────────────────────────────
+
+    let state_dir = (
+        $env.XDG_STATE_HOME?
+        | default ($env.HOME | path join ".local/state")
+    )
+
+    let agent_home = (
+        $env.AGENT_SANDBOX_HOME?
+        | default ($state_dir | path join "agent-sandbox/home")
+        | path expand
+    )
+
+    let runtime_dir = (
+        $env.XDG_RUNTIME_DIR? | default "/tmp"
+    )
+
+    let proxy = "http://127.0.0.1:2080"
+
+    mkdir $agent_home
+    ^chmod 700 $agent_home
+
+    let current_host_dir = pwd | path expand
+
+    # let agent_project_dir_host = construct_valid_project_path_for_agent $current_host_dir $agent_home
+
+    let split = $current_host_dir | path split | slice 1..
+    # Dropping home prefix
+    let split = if $split.0 == "home" {
+        $split | slice 2..
+    } else {
+        $split
+    }
+    let host_project_dir = [$agent_home, "projects", ...$split] | path join
+    log debug $"Host path for the agent's project: ($host_project_dir)"
+    mkdir $host_project_dir
+    let sandbox_project_dir = ["/home/sandbox/projects", ...$split] | path join
+    log debug $"Sandbox path for the agent's project: ($sandbox_project_dir)"
+
+    # ── Resolve executables and construct PATH ──────────────
+
+    let ncat = which ncat | get 0.path | path expand --strict
+    let socat = which socat | get 0.path | path expand --strict
+    let bash = which bash | get 0.path | path expand --strict
+
+    let sandbox_path = (
+        $env.PATH
+        | each {|p| try { $p | path expand --strict }}
+        | compact
+        | where {|p| $p | str starts-with "/nix/store/"}
+        | prepend "/run/current-system/sw/bin"
+        | append "/home/sandbox/.local/bin" # TODO: WTF?
+        | uniq
+        | str join ":"
+    )
+
+    # ── Per-instance runtime directory ─────────────────────
+
+    let instance = (
+        ^mktemp -d -- ($runtime_dir | path join "agent.XXXXXXXX")
+        | str trim
+    )
+
+    let socket = $instance | path join "proxy.sock"
+
+    # ── Host-side relay ────────────────────────────────────
+
+    #TODO: шо ето делает
+    let relay = job spawn {
+        ^$ncat -l -k -U $socket --exec $"($ncat) -4 127.0.0.1 2080"
+    }
+
+    try {
+
+        # Wait for the Unix socket to appear.
+        for _ in 1..100 {
+            if (^test -S $socket | complete).exit_code == 0 {
+                break
+            }
+            sleep 20ms
+        }
+
+        if (^test -S $socket | complete).exit_code != 0 {
+            error make {msg: "Host proxy relay failed to start"}
+        }
+
+        # ── Minimal user database ──────────────────────────
+
+        let uid = (^id -u | str trim)
+        let gid = (^id -g | str trim)
+
+        $"sandbox:x:($uid):($gid):Sandbox:/home/sandbox:/bin/sh\n"
+        | save ($instance | path join "passwd")
+
+        $"sandbox:x:($gid):\n"
+        | save ($instance | path join "group")
+
+        # ── Sandbox-side bootstrap ────────────────────────
+
+        let bootstrap = '
+            relay_bin="$1"
+            shift
+
+            "$relay_bin" \
+                TCP4-LISTEN:2080,bind=127.0.0.1,reuseaddr,fork \
+                UNIX-CONNECT:/proxy.sock </dev/null &
+
+            relay_pid=$!
+
+            for ((i=0; i<100; i++)); do
+                if ( : >/dev/tcp/127.0.0.1/2080 ) 2>/dev/null; then
+                    exec "$@"
+                fi
+
+                kill -0 "$relay_pid" || exit 1
+                sleep 0.02
+            done
+
+            echo "Sandbox proxy relay failed to start" >&2
+            exit 1
+        '
+
+        # ── Bubblewrap configuration ──────────────────────
+
+        let args = [
+            --unshare-all
+            --unshare-user
+            # FIXME: whether we need it
+            # --disable-userns
+            --die-with-parent
+            # FIXME: well, we need to do something with terminal
+            # --new-session
+            --cap-drop
+            ALL
+            --clearenv
+            --hostname
+            sandbox
+            # FIXME: don't forget
+            # --umask 077
+
+            #
+            --proc
+            /proc
+            #
+            --dev # access to devices??
+            /dev
+            #
+            --tmpfs
+            /tmp
+            #
+            --ro-bind
+            /nix/store
+            /nix/store
+            #
+            --ro-bind
+            /run/current-system/sw
+            /run/current-system/sw
+            #
+            --ro-bind-try
+            /etc/ssl/certs
+            /etc/ssl/certs
+            #
+            --ro-bind-try
+            /etc/static/ssl/certs
+            /etc/static/ssl/certs
+            #
+            --symlink
+            $bash
+            /bin/sh
+            #
+            --symlink
+            /run/current-system/sw/bin/env
+            /usr/bin/env
+            #
+            --ro-bind
+            ($instance | path join "passwd")
+            /etc/passwd
+            #
+            --ro-bind
+            ($instance | path join "group")
+            /etc/group
+            #
+            --bind
+            $current_host_dir
+            $sandbox_project_dir
+            #
+            --bind
+            $agent_home
+            /home/sandbox
+            #
+            --ro-bind
+            $socket
+            /proxy.sock
+            #
+            --setenv
+            HOME
+            /home/sandbox
+            #
+            --setenv
+            USER
+            sandbox
+            #
+            --setenv
+            LOGNAME
+            sandbox
+            #
+            --setenv
+            SHELL
+            /bin/sh
+            #
+            --setenv
+            PATH
+            $sandbox_path
+            #
+            --setenv
+            TERM
+            ($env.TERM? | default "xterm-256color")
+            #
+            --setenv
+            LANG
+            C.UTF-8
+            #
+            --setenv
+            HTTP_PROXY
+            $proxy
+            #
+            --setenv
+            HTTPS_PROXY
+            $proxy
+            #
+            --setenv
+            http_proxy
+            $proxy
+            #
+            --setenv
+            https_proxy
+            $proxy
+            #
+            --setenv
+            NO_PROXY
+            ""
+            #
+            --setenv
+            no_proxy
+            ""
+            #
+            --setenv
+            SSL_CERT_FILE
+            /etc/ssl/certs/ca-bundle.crt
+            #
+            --chdir
+            $sandbox_project_dir
+            #
+            --
+            $bash
+            -c
+            $bootstrap
+            sandbox-bootstrap
+            $socat
+            ...$argv
+        ]
+
+        ^bwrap ...$args
+    } finally {
+
+        # ── Cleanup ───────────────────────────────────────
+
+        try { job kill $relay }
+        rm -rf $instance
+    }
+}

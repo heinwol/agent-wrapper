@@ -50,8 +50,6 @@ def --wrapped main [...argv] {
 
     let current_host_dir = pwd | path expand
 
-    # let agent_project_dir_host = construct_valid_project_path_for_agent $current_host_dir $agent_home
-
     let split = $current_host_dir | path split | slice 1..
     # Dropping home prefix
     let split = if $split.0 == "home" {
@@ -59,9 +57,6 @@ def --wrapped main [...argv] {
     } else {
         $split
     }
-    let host_project_dir = [$agent_home, "projects", ...$split] | path join
-    log debug $"Host path for the agent's project: ($host_project_dir)"
-    mkdir $host_project_dir
     let sandbox_project_dir = ["/home/sandbox/projects", ...$split] | path join
     log debug $"Sandbox path for the agent's project: ($sandbox_project_dir)"
 
@@ -209,12 +204,12 @@ def --wrapped main [...argv] {
             /etc/group
             #
             --bind
-            $current_host_dir
-            $sandbox_project_dir
-            #
-            --bind
             $agent_home
             /home/sandbox
+            #
+            --bind
+            $current_host_dir
+            $sandbox_project_dir
             #
             --ro-bind
             $socket

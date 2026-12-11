@@ -26,7 +26,7 @@ def --wrapped main [...argv] {
         error make {msg: "Usage: agent-wrapper COMMAND [ARGS...]"}
     }
 
-    # ── Configuration ──────────────────────────────────────
+    # -- Configuration --------------------------------------
 
     let state_dir = (
         $env.XDG_STATE_HOME?
@@ -60,7 +60,7 @@ def --wrapped main [...argv] {
     let sandbox_project_dir = ["/home/sandbox/projects", ...$split] | path join
     log debug $"Sandbox path for the agent's project: ($sandbox_project_dir)"
 
-    # ── Resolve executables and construct PATH ──────────────
+    # -- Resolve executables and construct PATH --------------
 
     let ncat = which ncat | get 0.path | path expand --strict
     let socat = which socat | get 0.path | path expand --strict
@@ -77,7 +77,7 @@ def --wrapped main [...argv] {
         | str join ":"
     )
 
-    # ── Per-instance runtime directory ─────────────────────
+    # -- Per-instance runtime directory ---------------------
 
     let instance = (
         ^mktemp -d -- ($runtime_dir | path join "agent.XXXXXXXX")
@@ -86,7 +86,7 @@ def --wrapped main [...argv] {
 
     let socket = $instance | path join "proxy.sock"
 
-    # ── Host-side relay ────────────────────────────────────
+    # -- Host-side relay ------------------------------------
 
     #TODO: шо ето делает
     let relay = job spawn {
@@ -107,7 +107,7 @@ def --wrapped main [...argv] {
             error make {msg: "Host proxy relay failed to start"}
         }
 
-        # ── Minimal user database ──────────────────────────
+        # -- Minimal user database --------------------------
 
         let uid = (^id -u | str trim)
         let gid = (^id -g | str trim)
@@ -118,7 +118,7 @@ def --wrapped main [...argv] {
         $"sandbox:x:($gid):\n"
         | save ($instance | path join "group")
 
-        # ── Sandbox-side bootstrap ────────────────────────
+        # -- Sandbox-side bootstrap ------------------------
 
         let bootstrap = '
             relay_bin="$1"
@@ -143,7 +143,7 @@ def --wrapped main [...argv] {
             exit 1
         '
 
-        # ── Bubblewrap configuration ──────────────────────
+        # -- Bubblewrap configuration ----------------------
 
         let args = [
             --unshare-all
@@ -286,7 +286,7 @@ def --wrapped main [...argv] {
         ^bwrap ...$args
     } finally {
 
-        # ── Cleanup ───────────────────────────────────────
+        # -- Cleanup ---------------------------------------
 
         try { job kill $relay }
         rm -rf $instance

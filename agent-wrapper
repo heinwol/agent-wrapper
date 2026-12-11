@@ -19,7 +19,55 @@ def construct_valid_project_path_for_agent [current_project_dir: path, agent_hom
     return $sandbox_result_path
 }
 
-def --wrapped main [...argv] {
+def complete-wrapped-command [place: record] {
+    let argv = $place.command | skip 1
+    let commandline = $argv | str join " "
+    let completing_command = ($argv | length) <= 1
+    # Keep command-name discovery on PATH. Force external parsing for arguments,
+    # even when a Nushell command has the same name.
+    let commandline = if $completing_command or ($commandline | str starts-with "^") {
+        $commandline
+    } else {
+        $"^($commandline)"
+    }
+    let completions = $commandline | commandline complete --detailed
+
+    let completions = if $completing_command {
+        $completions
+        | where {|item|
+            ($item.kind != "command" or $item.type == "external"
+                or (which --all $item.value | any {|match| $match.type == "external"}))
+        }
+        | each {|item|
+            if $item.kind == "command" and $item.type != "external" {
+                $item | update type external | reject description
+            } else {
+                $item
+            }
+        }
+    } else {
+        $completions
+    }
+
+    # Translate the delegated spans so --flag=value can replace just the value.
+    let offset = $place.cursor - ($commandline | encode utf-8 | bytes length)
+    {
+        options: {filter: false}
+        completions: ($completions | each {|item|
+            $item | update span {
+                start: ($item.span.start + $offset)
+                end: ($item.span.end + $offset)
+            }
+        })
+    }
+}
+
+@complete "complete-wrapped-command"
+export def --wrapped main [...argv] {
+    agent-wrapper-cmd ...$argv
+}
+
+export def agent-wrapper-cmd [...argv] {
     log warning "don't forget to set --umask when it works"
 
     if ($argv | is-empty) {
